@@ -53,14 +53,14 @@ rusty-opus = { version = "1", optional = true }
 rusty_mp3 = { version = "1", optional = true }
 getrandom = { version = "0.3", optional = true }
 
-# `podcasts`: hyper over rustls (ring, no OpenSSL) and the feed parser (quick-xml 0.37: see the
-# ignored advisories in deny.toml).
+# `podcasts`: hyper over rustls (ring, no OpenSSL) and the feed parser. quick-xml 0.42 and
+# later refuse a feed with a byte that isn't UTF-8; 0.41 lets `parse_feed` read the rest of it.
 hyper-rustls = { version = "0.27", optional = true, default-features = false, features = ["ring", "http1", "tls12"] }
 rustls = { version = "0.23", optional = true, default-features = false, features = ["ring", "std", "tls12", "logging"] }
 rustls-native-certs = { version = "0.8", optional = true }
 rustls-pki-types = { version = "1", optional = true, features = ["std"] }
 webpki-roots = { version = "1", optional = true }
-quick-xml = { version = "0.37", optional = true }
+quick-xml = { version = "0.41", optional = true }
 sha1 = { version = "0.10", optional = true }
 
 [dev-dependencies]
