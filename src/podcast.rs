@@ -1,6 +1,7 @@
 //! Podcasts: feeds fetched and parsed here, episodes downloaded beside the
 //! server's state, played like any other file.
 
+use std::borrow::Cow;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -463,27 +464,65 @@ struct Feed {
     episodes: Vec<Episode>,
 }
 
+/// What the feed wrote as text or as an attribute's value, its references resolved. `None` when it
+/// isn't UTF-8 or holds a reference that can't be resolved.
+fn unescaped(raw: &[u8]) -> Option<String> {
+    let raw = std::str::from_utf8(raw).ok()?;
+    quick_xml::escape::unescape(raw).ok().map(Cow::into_owned)
+}
+
+/// The trimmed text of a finished run, leaving `run` empty. The run is trimmed before its
+/// references are resolved, so the spaces beside a reference, and a space written as one, stay.
+fn end_run(run: &mut Vec<u8>) -> Option<String> {
+    let space = |b: &u8| matches!(b, b' ' | b'\t' | b'\r' | b'\n');
+    let text = run.iter().position(|b| !space(b)).map(|start| {
+        let end = run.iter().rposition(|b| !space(b)).map_or(start, |i| i + 1);
+        unescaped(&run[start..end]).unwrap_or_default()
+    });
+    run.clear();
+    text
+}
+
 fn parse_feed(bytes: &[u8]) -> Result<Feed, String> {
     let mut reader = quick_xml::Reader::from_reader(bytes);
-    reader.config_mut().trim_text(true);
+    // A lone `&` is text here, and `end_run` answers for it.
+    reader.config_mut().allow_dangling_amp = true;
     let mut feed = Feed::default();
     let mut path: Vec<String> = Vec::new();
     let mut item: Option<Episode> = None;
     let mut saw_channel = false;
+    // The text since the last markup, as the feed wrote it: the reader splits it at every
+    // reference. It never outgrows the feed (`MAX_FEED`).
+    let mut run: Vec<u8> = Vec::new();
     let mut buf = Vec::new();
     loop {
         let event = reader
             .read_event_into(&mut buf)
             .map_err(|e| format!("that isn't a feed: {e}"))?;
         match &event {
+            Event::Text(text) => run.extend_from_slice(text),
+            Event::GeneralRef(name) => {
+                run.push(b'&');
+                run.extend_from_slice(name);
+                run.push(b';');
+            }
+            _ => {
+                if let Some(text) = end_run(&mut run) {
+                    add_text(&mut feed, item.as_mut(), &path, text);
+                }
+            }
+        }
+        match &event {
             Event::Start(tag) | Event::Empty(tag) => {
                 let name = String::from_utf8_lossy(tag.name().as_ref()).into_owned();
                 let attr = |key: &[u8]| {
+                    // The first of a name wins, so the reader needn't look for duplicates: its
+                    // check is what a tag with very many attributes makes slow.
                     tag.attributes()
+                        .with_checks(false)
                         .flatten()
                         .find(|a| a.key.as_ref() == key)
-                        .and_then(|a| a.unescape_value().ok())
-                        .map(|v| v.into_owned())
+                        .and_then(|a| unescaped(&a.value))
                 };
                 saw_channel |= name == "channel";
                 match name.as_str() {
@@ -519,38 +558,9 @@ fn parse_feed(bytes: &[u8]) -> Result<Feed, String> {
                 }
                 path.pop();
             }
-            Event::Text(_) | Event::CData(_) => {
-                let text = match &event {
-                    Event::Text(t) => t.unescape().map(|c| c.into_owned()).unwrap_or_default(),
-                    Event::CData(c) => String::from_utf8_lossy(c.as_ref()).into_owned(),
-                    _ => unreachable!(),
-                };
-                let field = path.last().map(String::as_str).unwrap_or("");
-                let parent = path
-                    .len()
-                    .checked_sub(2)
-                    .map(|i| path[i].as_str())
-                    .unwrap_or("");
-                if let Some(e) = &mut item {
-                    match field {
-                        "title" => e.title.push_str(&text),
-                        "guid" => e.guid.push_str(&text),
-                        "description" | "itunes:summary" if e.description.is_empty() => {
-                            e.description.push_str(&text)
-                        }
-                        "pubDate" => e.published_ms = parse_rfc2822(&text),
-                        "itunes:duration" => e.duration_s = parse_duration(&text),
-                        _ => {}
-                    }
-                } else if parent == "channel" {
-                    match field {
-                        "title" => feed.title.push_str(&text),
-                        "description" => feed.description.push_str(&text),
-                        _ => {}
-                    }
-                } else if parent == "image" && field == "url" && feed.image.is_none() {
-                    feed.image = Some(text);
-                }
+            Event::CData(data) => {
+                let text = String::from_utf8_lossy(data).into_owned();
+                add_text(&mut feed, item.as_mut(), &path, text);
             }
             Event::Eof => break,
             _ => {}
@@ -561,6 +571,36 @@ fn parse_feed(bytes: &[u8]) -> Result<Feed, String> {
         return Err("that isn't a podcast feed".into());
     }
     Ok(feed)
+}
+
+/// Puts a piece of text where the element it stands in, the last of `path`, says.
+fn add_text(feed: &mut Feed, item: Option<&mut Episode>, path: &[String], text: String) {
+    let field = path.last().map(String::as_str).unwrap_or("");
+    let parent = path
+        .len()
+        .checked_sub(2)
+        .map(|i| path[i].as_str())
+        .unwrap_or("");
+    if let Some(e) = item {
+        match field {
+            "title" => e.title.push_str(&text),
+            "guid" => e.guid.push_str(&text),
+            "description" | "itunes:summary" if e.description.is_empty() => {
+                e.description.push_str(&text)
+            }
+            "pubDate" => e.published_ms = parse_rfc2822(&text),
+            "itunes:duration" => e.duration_s = parse_duration(&text),
+            _ => {}
+        }
+    } else if parent == "channel" {
+        match field {
+            "title" => feed.title.push_str(&text),
+            "description" => feed.description.push_str(&text),
+            _ => {}
+        }
+    } else if parent == "image" && field == "url" && feed.image.is_none() {
+        feed.image = Some(text);
+    }
 }
 
 /// `1:02:03`, `02:03` or plain seconds.
@@ -648,5 +688,93 @@ mod tests {
         );
         assert_eq!(iso8601(e.published_ms.unwrap()), "2024-10-02T13:00:00.000Z");
         assert!(parse_feed(b"<html><body>nope</body></html>").is_err());
+    }
+
+    /// The first episode of a feed whose item holds `item` and an enclosure with the URL `url`.
+    fn first(item: &[u8], url: &str) -> Option<Episode> {
+        let enclosure = format!(r#"<enclosure url="{url}"/></item></channel></rss>"#);
+        let feed = [b"<rss><channel><item>", item, enclosure.as_bytes()].concat();
+        parse_feed(&feed).unwrap().episodes.into_iter().next()
+    }
+
+    #[test]
+    fn text_is_unescaped_and_trimmed_per_run() {
+        for (raw, title) in [
+            ("A &amp; B", "A & B"),
+            ("\n &lt;b&gt; &quot;x&apos; \t", "<b> \"x'"),
+            (
+                "&#65;&#x42; it&#8217;s &#x1F3A7;",
+                "AB it\u{2019}s \u{1F3A7}",
+            ),
+            // Only what the feed wrote as white space is trimmed, not a reference to it.
+            (" &#32;x&#10; ", " x\n"),
+            ("a\r\n b", "a\r\n b"),
+            ("&amp;amp;", "&amp;"),
+            ("<![CDATA[ <i>A</i> &amp; B ]]>", " <i>A</i> &amp; B "),
+            // Markup ends a run, and each run is trimmed by itself.
+            ("One <!-- x --> &amp; <![CDATA[ 2 ]]> three", "One& 2 three"),
+            // A reference that can't be resolved empties its run, and only that.
+            ("Rock &nbsp; Roll", ""),
+            ("AT&T", ""),
+            ("AT&T &amp; co", ""),
+            ("a &; b", ""),
+            ("&#0;", ""),
+            ("&#x110000;", ""),
+            ("&#xZZ;", ""),
+            ("&bad;<![CDATA[kept]]>", "kept"),
+        ] {
+            let item = format!("<title>{raw}</title><guid>{raw}</guid>");
+            let e = first(item.as_bytes(), "http://x/1.mp3").unwrap();
+            assert_eq!(e.title, title, "{raw}");
+            let guid = if title.is_empty() { &e.url } else { title };
+            assert_eq!(e.guid, guid, "{raw}");
+        }
+        // Text that isn't UTF-8 is dropped; the feed still parses.
+        let e = first(b"<title>caf\xe9 &amp; co</title>", "http://x/1.mp3").unwrap();
+        assert_eq!(e.title, "");
+        // A description is its first run that says something.
+        let item = b"<description>A &amp; B<br/>C</description><itunes:summary>D</itunes:summary>";
+        assert_eq!(first(item, "u").unwrap().description, "A & B");
+    }
+
+    #[test]
+    fn enclosure_urls_are_unescaped() {
+        let url = |raw| first(b"", raw).map(|e| e.url);
+        assert_eq!(
+            url("http://x/1.mp3?a=1&amp;b=2&#38;c=&#x33;").as_deref(),
+            Some("http://x/1.mp3?a=1&b=2&c=3")
+        );
+        assert_eq!(url(" a\n\tb ").as_deref(), Some(" a\n\tb "));
+        assert_eq!(url("http://x/?a=1&b=2"), None);
+        assert_eq!(url("http://x/&nope;"), None);
+    }
+
+    #[test]
+    fn a_channel_reads_entities_and_broken_feeds_dont_panic() {
+        let feed = parse_feed(
+            b"<rss><channel><title>A &amp; B</title><description>x &lt; y</description>\
+              <image><url>http://x/c?a=1&amp;b=2</url></image>\
+              <item><title>cut &amp; off",
+        )
+        .unwrap();
+        assert_eq!(
+            (feed.title.as_str(), feed.description.as_str()),
+            ("A & B", "x < y")
+        );
+        assert_eq!(feed.image.as_deref(), Some("http://x/c?a=1&b=2"));
+        assert!(feed.episodes.is_empty());
+        // The text a feed is cut off in still counts.
+        let cut = parse_feed(b"<rss><channel><title>A &amp; B ").unwrap();
+        assert_eq!(cut.title, "A & B");
+
+        for broken in [
+            "<rss><channel><title>A &amp; B</channel></rss>",
+            "<rss><channel><title>A</title",
+            "<rss><channel><title><![CDATA[A",
+            // Atom isn't read.
+            r#"<feed xmlns="http://www.w3.org/2005/Atom"><title>A &amp; B</title></feed>"#,
+        ] {
+            assert!(parse_feed(broken.as_bytes()).is_err(), "{broken}");
+        }
     }
 }

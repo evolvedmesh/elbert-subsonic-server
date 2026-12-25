@@ -15,6 +15,9 @@ use rustls::{ClientConfig, RootCertStore};
 
 type HttpClient = Client<HttpsConnector<HttpConnector>, Full<Bytes>>;
 
+// rustls 0.23.48 deprecates its ring provider because ring has no post-quantum key exchange. ring
+// stays for now: aws-lc-rs, the alternative, is harder to cross-compile for every platform this runs on.
+#[allow(deprecated)]
 fn crypto() -> Arc<rustls::crypto::CryptoProvider> {
     static P: OnceLock<Arc<rustls::crypto::CryptoProvider>> = OnceLock::new();
     P.get_or_init(|| Arc::new(rustls::crypto::ring::default_provider()))
